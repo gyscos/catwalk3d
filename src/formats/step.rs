@@ -4,7 +4,7 @@ use super::{
 };
 use crate::Result;
 use crate::instanced::{IndexedMesh, IndexedTriangle, InstancedScene, MeshInstance};
-use crate::scene::{Scene, Triangle, Vec3};
+use crate::scene::{Scene, Triangle, TriangleAppearance, Vec3};
 use ruststep::ast::{EntityInstance, Name, Parameter, Record};
 use ruststep::tables::EntityTable;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -96,6 +96,12 @@ impl GeometryOutput for Scene {
     }
 
     fn append_unplaced(&mut self, _id: u64, mesh: Scene, _budget: &mut Budget) -> Result<()> {
+        let offset = self.triangles.len();
+        self.appearances.extend(
+            mesh.appearances
+                .into_iter()
+                .map(|(index, appearance)| (offset + index, appearance)),
+        );
         self.triangles.extend(mesh.triangles);
         Ok(())
     }
@@ -1548,6 +1554,24 @@ fn append_mesh(
     Ok(())
 }
 
+/// The unit surface normals at the corners of a tessellated face, for smooth shading.
+///
+/// Returns `None`, leaving the face flat-shaded, when a corner has no normal or a degenerate
+/// one: Truck yields NaN normals where a surface is singular, such as at the pole of a fillet.
+fn surface_normals(
+    mesh: &truck_meshalgo::prelude::PolygonMesh,
+    face: &[truck_meshalgo::prelude::StandardVertex],
+) -> Option<Vec<Vec3>> {
+    face.iter()
+        .map(|vertex| {
+            let normal = mesh.normals().get(vertex.nor?)?;
+            let normal = Vec3::new(normal.x, normal.y, normal.z);
+            let length = normal.length();
+            (length.is_finite() && length > 0.).then(|| normal / length)
+        })
+        .collect()
+}
+
 /// Identify outer-shell hints without requiring unused faceted geometry to be valid.
 fn faceted_outer_hint(entity: &EntityInstance) -> Option<u64> {
     let (_, parts) = records(entity);
@@ -1823,13 +1847,24 @@ fn parse_output<O: GeometryOutput>(text: &str) -> Result<O> {
                         .ok_or_else(|| "STEP tessellation returned an invalid vertex index".into())
                 })
                 .collect::<Result<Vec<_>>>()?;
-            for vertices in super::mesh::triangulate_polygon(&polygon)? {
+            let normals = surface_normals(&mesh, face);
+            for corners in super::mesh::triangulate_polygon_indices(&polygon)? {
                 if scene.triangles.len() >= MAX_TRIANGLES {
                     return Err("STEP tessellation exceeds triangle limit".into());
                 }
-                budget.triangles(1, false)?;
+                let normals = normals.as_ref().map(|normals| corners.map(|i| normals[i]));
+                budget.triangles(1, normals.is_some())?;
+                if normals.is_some() {
+                    scene.appearances.insert(
+                        scene.triangles.len(),
+                        TriangleAppearance {
+                            normals,
+                            ..TriangleAppearance::default()
+                        },
+                    );
+                }
                 scene.triangles.push(Triangle {
-                    vertices,
+                    vertices: corners.map(|i| polygon[i]),
                     color: None,
                 });
             }
@@ -1940,8 +1975,8 @@ mod tests {
         assert!(parse(&broken).is_err());
     }
 
-    #[test]
-    fn curved_step_cylinder_is_tessellated_as_a_surface() {
+    /// A cylinder of radius 1 standing on the origin, 2 high.
+    fn cylinder_step() -> String {
         let vertex = builder::vertex(Point3::new(1.0, 0.0, 0.0));
         let circle = builder::rsweep(
             &vertex,
@@ -1951,10 +1986,13 @@ mod tests {
         );
         let disk = builder::try_attach_plane(&[circle]).unwrap();
         let cylinder = builder::tsweep(&disk, Vector3::new(0.0, 0.0, 2.0)).compress();
-        let text =
-            CompleteStepDisplay::new(StepModel::from(&cylinder), StepHeaderDescriptor::default())
-                .to_string();
-        let scene = parse(&text).unwrap();
+        CompleteStepDisplay::new(StepModel::from(&cylinder), StepHeaderDescriptor::default())
+            .to_string()
+    }
+
+    #[test]
+    fn curved_step_cylinder_is_tessellated_as_a_surface() {
+        let scene = parse(&cylinder_step()).unwrap();
         assert!(scene.triangles.len() > 40);
         let area: f64 = scene
             .triangles
@@ -1971,6 +2009,29 @@ mod tests {
             && p.y.abs() <= 1.00001
             && p.z >= -1e-6
             && p.z <= 2.000_001));
+    }
+
+    #[test]
+    fn step_faces_carry_outward_surface_normals() {
+        let scene = parse(&cylinder_step()).unwrap();
+        assert_eq!(scene.appearances.len(), scene.triangles.len());
+        for (index, triangle) in scene.triangles.iter().enumerate() {
+            let normals = scene.appearances[&index].normals.unwrap();
+            let heights = triangle.vertices.map(|corner| corner.z);
+            for (corner, normal) in triangle.vertices.into_iter().zip(normals) {
+                let expected = if heights.iter().all(|z| z.abs() < 1e-9) {
+                    Vec3::new(0.0, 0.0, -1.0)
+                } else if heights.iter().all(|z| (z - 2.0).abs() < 1e-9) {
+                    Vec3::new(0.0, 0.0, 1.0)
+                } else {
+                    Vec3::new(corner.x, corner.y, 0.0).normalized()
+                };
+                assert!(
+                    (normal - expected).length() < 1e-6,
+                    "{normal:?} at {corner:?}"
+                );
+            }
+        }
     }
 
     #[test]
